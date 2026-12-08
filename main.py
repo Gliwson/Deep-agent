@@ -8,11 +8,13 @@ import ast
 import shutil
 from typing import Dict, Any, Optional, List, Tuple
 from pathlib import Path
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from openai import AsyncAzureOpenAI
 from pydantic import BaseModel
 from dotenv import load_dotenv
 import mimetypes
+import secrets
 import tempfile
 import threading
 import time
@@ -25,6 +27,31 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Deep Agent Backend", version="2.0.0")
+
+# Optional shared token. The API can read/write any file and run shell commands, so when the server is
+# reachable from anything other than localhost, set DEEP_AGENT_API_TOKEN and send it as
+# "Authorization: Bearer <token>" (REST) or "?token=<token>" / the same header (WebSocket).
+API_TOKEN = os.getenv("DEEP_AGENT_API_TOKEN") or None
+PUBLIC_PATHS = {"/", "/health"}
+
+
+def _token_ok(provided: Optional[str]) -> bool:
+    if API_TOKEN is None:
+        return True
+    return provided is not None and secrets.compare_digest(provided.encode(), API_TOKEN.encode())
+
+
+def _bearer(header_value: Optional[str]) -> Optional[str]:
+    if header_value and header_value.lower().startswith("bearer "):
+        return header_value[7:].strip()
+    return None
+
+
+@app.middleware("http")
+async def require_token(request: Request, call_next):
+    if request.url.path not in PUBLIC_PATHS and not _token_ok(_bearer(request.headers.get("authorization"))):
+        return JSONResponse(status_code=status.HTTP_401_UNAUTHORIZED, content={"detail": "Unauthorized"})
+    return await call_next(request)
 
 # Initialize Azure OpenAI
 def get_azure_openai_client():
@@ -109,7 +136,7 @@ class AgentResponse(BaseModel):
 class DeepAgent:
     def __init__(self):
         self.client = client
-        self.workspace_root = Path("/workspace")
+        self.workspace_root = Path(os.getenv("DEEP_AGENT_WORKSPACE", "/workspace"))
         self.temp_dir = Path(tempfile.gettempdir()) / "deep_agent"
         self.temp_dir.mkdir(exist_ok=True)
         
@@ -724,6 +751,10 @@ manager = ConnectionManager()
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    provided = websocket.query_params.get("token") or _bearer(websocket.headers.get("authorization"))
+    if not _token_ok(provided):
+        await websocket.close(code=1008)
+        return
     await manager.connect(websocket)
     try:
         while True:
@@ -882,4 +913,5 @@ async def create_mock_api(mock_type: str, mock_data: Dict[str, Any]):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # Default to localhost: the API exposes file access and shell execution.
+    uvicorn.run(app, host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "8000")))

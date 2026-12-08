@@ -150,22 +150,18 @@ class TestDeepAgent:
                     assert "written successfully" in result.message
     
     @pytest.mark.asyncio
-    async def test_list_directory_success(self):
+    async def test_list_directory_success(self, tmp_path):
         """Test successful directory listing"""
-        mock_path = Mock()
-        mock_path.exists.return_value = True
-        mock_path.iterdir.return_value = [
-            Mock(name="file1.py", is_file=Mock(return_value=True), is_dir=Mock(return_value=False), stat=Mock(return_value=Mock(st_size=100, st_mtime=1234567890))),
-            Mock(name="dir1", is_file=Mock(return_value=False), is_dir=Mock(return_value=True), stat=Mock(return_value=Mock(st_size=None, st_mtime=1234567890)))
-        ]
-        
-        with patch("pathlib.Path") as mock_path_class:
-            mock_path_class.return_value = mock_path
-            result = await self.agent.list_directory("test_dir")
-            
-            assert result.success is True
-            assert len(result.data["items"]) == 2
-    
+        (tmp_path / "file1.py").write_text("x = 1")
+        (tmp_path / "dir1").mkdir()
+
+        result = await self.agent.list_directory(str(tmp_path))
+
+        assert result.success is True
+        assert len(result.data["items"]) == 2
+        names = {item["name"] for item in result.data["items"]}
+        assert names == {"file1.py", "dir1"}
+
     @pytest.mark.asyncio
     async def test_search_text_success(self):
         """Test successful text search"""
@@ -195,24 +191,15 @@ class TestDeepAgent:
                     assert "replaced successfully" in result.message
     
     @pytest.mark.asyncio
-    async def test_execute_command_success(self):
+    async def test_execute_command_success(self, tmp_path):
         """Test successful command execution"""
-        mock_process = Mock()
-        mock_process.returncode = 0
-        mock_process.communicate = AsyncMock(return_value=(b"output", b""))
-        
-        with patch("asyncio.create_subprocess_shell", return_value=mock_process):
-            with patch("asyncio.wait_for", side_effect=lambda coro, timeout: coro):
-                with patch("pathlib.Path.exists", return_value=True):
-                    # Mock the workspace_root
-                    self.agent.workspace_root = Mock()
-                    self.agent.workspace_root.exists.return_value = True
-                    request = TerminalRequest(command="ls")
-                    result = await self.agent.execute_command(request)
-                    
-                    assert result.success is True
-                    assert "executed" in result.message
-    
+        request = TerminalRequest(command="echo output", working_directory=str(tmp_path))
+        result = await self.agent.execute_command(request)
+
+        assert result.success is True
+        assert "executed" in result.message
+        assert result.data["stdout"].strip() == "output"
+
     @pytest.mark.asyncio
     async def test_plan_task_success(self):
         """Test successful task planning"""
@@ -392,3 +379,33 @@ class TestPerformance:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+class TestApiToken:
+    """The optional DEEP_AGENT_API_TOKEN guards the REST API and the WebSocket."""
+
+    def test_without_token_configured_api_is_open(self):
+        from fastapi.testclient import TestClient
+        import main
+        with patch.object(main, "API_TOKEN", None):
+            client = TestClient(main.app)
+            assert client.get("/health").status_code == 200
+            assert client.post("/api/plan", json={}).status_code != 401
+
+    def test_with_token_configured_requests_need_it(self):
+        from fastapi.testclient import TestClient
+        from starlette.websockets import WebSocketDisconnect as StarletteDisconnect
+        import main
+        with patch.object(main, "API_TOKEN", "s3cret"):
+            client = TestClient(main.app)
+            assert client.get("/health").status_code == 200
+            assert client.post("/api/execute", json={"command": "echo hi"}).status_code == 401
+            assert client.post("/api/execute", json={"command": "echo hi"},
+                               headers={"Authorization": "Bearer wrong"}).status_code == 401
+            ok = client.post("/api/list-directory", headers={"Authorization": "Bearer s3cret"})
+            assert ok.status_code == 200
+            with pytest.raises(StarletteDisconnect):
+                with client.websocket_connect("/ws") as ws:
+                    ws.receive_text()
+            with client.websocket_connect("/ws?token=s3cret") as ws:
+                ws.send_text("not json")
+                assert "Invalid JSON" in ws.receive_text()
