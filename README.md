@@ -39,8 +39,8 @@ Zaawansowane narzędzie do analizy kodu z funkcjami podobnymi do Cursor/Kite, al
 git clone <repository-url>
 cd deep-agent-backend
 
-# Instalacja zależności
-pip install -r requirements.txt
+# Instalacja zależności (requirements-dev.txt dokłada pytest, httpx, flake8)
+pip install -r requirements-dev.txt
 
 # Konfiguracja środowiska
 cp .env.example .env
@@ -76,8 +76,17 @@ AZURE_OPENAI_DEPLOYMENT_NAME=your-deployment-name
 
 ### Serwer Backend
 ```bash
-python main.py
+python main.py            # domyślnie http://127.0.0.1:8000
 ```
+
+### Docker
+```bash
+docker build -t deep-agent .
+docker run --rm -p 127.0.0.1:8000:8000 --env-file .env \
+  -e DEEP_AGENT_API_TOKEN=$(openssl rand -hex 32) \
+  -v "$PWD/workspace:/workspace" deep-agent
+```
+Obraz działa jako użytkownik bez roota i ma `HEALTHCHECK` na `/health`.
 
 ### Testy
 ```bash
@@ -206,9 +215,11 @@ AZURE_OPENAI_DEPLOYMENT_NAME=your-deployment-name
 ```
 
 ### Ustawienia Aplikacji
-- **Port**: 8000 (domyślnie)
-- **Host**: 0.0.0.0
-- **Workspace**: /workspace (domyślnie)
+- **Port**: `PORT`, domyślnie 8000
+- **Host**: `HOST`, domyślnie `127.0.0.1` (w obrazie Docker `0.0.0.0`)
+- **Workspace**: `DEEP_AGENT_WORKSPACE`, domyślnie `/workspace`
+- **Token API**: `DEEP_AGENT_API_TOKEN` — gdy ustawiony, REST wymaga `Authorization: Bearer <token>`,
+  a WebSocket `ws://host:8000/ws?token=<token>` (albo tego samego nagłówka). `/` i `/health` są publiczne.
 
 ## 📊 Przykłady Użycia
 
@@ -287,6 +298,10 @@ python -m pytest test_agent.py::TestPerformance -v
 ```
 
 ## 🔒 Bezpieczeństwo
+
+> **Uwaga:** API czyta i zapisuje dowolne pliki dostępne dla procesu oraz wykonuje polecenia powłoki.
+> Nie wystawiaj go poza localhost bez `DEEP_AGENT_API_TOKEN`, TLS (reverse proxy) i izolacji (kontener
+> bez roota, zamontowany tylko katalog roboczy). Ścieżki nie są ograniczane do workspace.
 
 - **Walidacja wejścia** - wszystkie dane są walidowane
 - **Timeout komend** - ochrona przed zawieszeniem

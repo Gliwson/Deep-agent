@@ -1,0 +1,16 @@
+# Sekrety i lokalna konfiguracja
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+.DS_Store
