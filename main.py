@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import shutil
 import signal
 from typing import Dict, Any, Optional, List, Tuple
 from pathlib import Path
+from urllib.parse import urlsplit
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from openai import AsyncAzureOpenAI
@@ -29,10 +31,20 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Deep Agent Backend", version="2.0.0")
 
-# Optional shared token. The API can read/write any file and run shell commands, so when the server is
-# reachable from anything other than localhost, set DEEP_AGENT_API_TOKEN and send it as
-# "Authorization: Bearer <token>" (REST) or "?token=<token>" / the same header (WebSocket).
+# Access control. The API can read/write any file and run shell commands, so:
+# - DEEP_AGENT_API_TOKEN set: every request except PUBLIC_PATHS needs "Authorization: Bearer <token>"
+#   (REST) or "?token=<token>" / the same header (WebSocket).
+# - no token: only loopback clients addressing the server by a loopback host name are served
+#   (blocks LAN access, a published Docker port and DNS rebinding).
+# - always: requests carrying a browser Origin header must come from an allowed origin
+#   (loopback origins + DEEP_AGENT_ALLOWED_ORIGINS). Browsers do not apply CORS to WebSockets
+#   and send some cross-site POSTs without a preflight, so without this any web page could drive the agent.
 API_TOKEN = os.getenv("DEEP_AGENT_API_TOKEN") or None
+ALLOWED_ORIGINS = {
+    origin.strip().rstrip("/").lower()
+    for origin in os.getenv("DEEP_AGENT_ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+}
 PUBLIC_PATHS = {"/", "/health"}
 
 
@@ -48,11 +60,88 @@ def _bearer(header_value: Optional[str]) -> Optional[str]:
     return None
 
 
+def _is_loopback(host: Optional[str]) -> bool:
+    if not host:
+        return False
+    host = host.strip().lower().strip("[]")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_header_name(value: Optional[str]) -> Optional[str]:
+    """Host name from a Host header: 'localhost:8000', '[::1]:8000', '127.0.0.1'."""
+    if not value:
+        return None
+    try:
+        return urlsplit("//" + value.strip()).hostname
+    except ValueError:
+        return None
+
+
+def _origin_ok(origin: Optional[str]) -> bool:
+    if origin is None:
+        return True  # non-browser clients (curl, python websockets) do not send Origin
+    normalized = origin.strip().rstrip("/").lower()
+    if normalized in ALLOWED_ORIGINS:
+        return True
+    try:
+        parsed = urlsplit(normalized)
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and _is_loopback(parsed.hostname)
+
+
+def _access_error(client_host: Optional[str], host_header: Optional[str], origin: Optional[str],
+                  token: Optional[str], public: bool = False) -> Optional[Tuple[int, str]]:
+    """Return (status, detail) when the request must be rejected, None when it is allowed."""
+    if not _origin_ok(origin):
+        return status.HTTP_403_FORBIDDEN, "Origin not allowed"
+    if public:
+        return None
+    if API_TOKEN is None:
+        if not (_is_loopback(client_host) and _is_loopback(_host_header_name(host_header))):
+            return status.HTTP_403_FORBIDDEN, "Local access only; set DEEP_AGENT_API_TOKEN to allow remote clients"
+        return None
+    if not _token_ok(token):
+        return status.HTTP_401_UNAUTHORIZED, "Unauthorized"
+    return None
+
+
 @app.middleware("http")
 async def require_token(request: Request, call_next):
-    if request.url.path not in PUBLIC_PATHS and not _token_ok(_bearer(request.headers.get("authorization"))):
-        return JSONResponse(status_code=status.HTTP_401_UNAUTHORIZED, content={"detail": "Unauthorized"})
+    error = _access_error(
+        request.client.host if request.client else None,
+        request.headers.get("host"),
+        request.headers.get("origin"),
+        _bearer(request.headers.get("authorization")),
+        public=request.url.path in PUBLIC_PATHS,
+    )
+    if error:
+        return JSONResponse(status_code=error[0], content={"detail": error[1]})
     return await call_next(request)
+
+
+class _RedactTokenFilter(logging.Filter):
+    """Keep '?token=...' (WebSocket auth) out of uvicorn access/error logs."""
+
+    _pattern = re.compile(r"(token=)[^&\s\"']+", re.IGNORECASE)
+
+    def _redact(self, value):
+        return self._pattern.sub(r"\1***", value) if isinstance(value, str) else value
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = self._redact(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._redact(arg) for arg in record.args)
+        return True
+
+
+for _logger_name in ("uvicorn.access", "uvicorn.error"):
+    logging.getLogger(_logger_name).addFilter(_RedactTokenFilter())
 
 # Initialize Azure OpenAI
 def get_azure_openai_client():
@@ -799,7 +888,13 @@ manager = ConnectionManager()
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     provided = websocket.query_params.get("token") or _bearer(websocket.headers.get("authorization"))
-    if not _token_ok(provided):
+    error = _access_error(
+        websocket.client.host if websocket.client else None,
+        websocket.headers.get("host"),
+        websocket.headers.get("origin"),
+        provided,
+    )
+    if error:
         await websocket.close(code=1008)
         return
     await manager.connect(websocket)
@@ -808,6 +903,14 @@ async def websocket_endpoint(websocket: WebSocket):
             data = await websocket.receive_text()
             await handle_websocket_message(websocket, data)
     except WebSocketDisconnect:
+        pass
+    except Exception as e:  # e.g. a binary frame: receive_text() raises KeyError
+        logger.warning(f"Closing WebSocket after unexpected error: {e!r}")
+        try:
+            await websocket.close(code=1003)
+        except Exception:
+            pass
+    finally:
         manager.disconnect(websocket)
 
 async def handle_websocket_message(websocket: WebSocket, message: str):

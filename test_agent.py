@@ -490,13 +490,87 @@ if __name__ == "__main__":
 class TestApiToken:
     """The optional DEEP_AGENT_API_TOKEN guards the REST API and the WebSocket."""
 
-    def test_without_token_configured_api_is_open(self):
+    def test_without_token_configured_loopback_clients_are_served(self, tmp_path):
         from fastapi.testclient import TestClient
         import main
         with patch.object(main, "API_TOKEN", None):
-            client = TestClient(main.app)
+            client = TestClient(main.app, client=("127.0.0.1", 50000), base_url="http://localhost:8000")
             assert client.get("/health").status_code == 200
-            assert client.post("/api/plan", json={}).status_code != 401
+            ok = client.post("/api/execute", json={"command": "echo hi", "working_directory": str(tmp_path)})
+            assert ok.status_code == 200
+            assert ok.json()["data"]["stdout"].strip() == "hi"
+
+    def test_without_token_configured_remote_clients_are_rejected(self):
+        from fastapi.testclient import TestClient
+        import main
+        with patch.object(main, "API_TOKEN", None):
+            # e.g. a published Docker port or another machine in the LAN
+            remote = TestClient(main.app, client=("172.17.0.1", 50000), base_url="http://localhost:8000")
+            assert remote.get("/health").status_code == 200
+            assert remote.post("/api/execute", json={"command": "echo hi"}).status_code == 403
+
+    def test_without_token_configured_dns_rebinding_host_is_rejected(self):
+        from fastapi.testclient import TestClient
+        import main
+        with patch.object(main, "API_TOKEN", None):
+            # loopback peer, but the browser thinks it talks to attacker.example (DNS rebinding)
+            client = TestClient(main.app, client=("127.0.0.1", 50000), base_url="http://attacker.example:8000")
+            assert client.post("/api/execute", json={"command": "echo hi"}).status_code == 403
+
+    def test_cross_site_origin_is_rejected_for_rest_and_websocket(self, tmp_path):
+        from fastapi.testclient import TestClient
+        from starlette.websockets import WebSocketDisconnect as StarletteDisconnect
+        import main
+        marker = tmp_path / "pwned"
+        with patch.object(main, "API_TOKEN", None):
+            client = TestClient(main.app, client=("127.0.0.1", 50000), base_url="http://localhost:8000")
+            # fetch(..., {mode: "no-cors", body: new Blob([json])}) sends no Content-Type and no preflight
+            body = json.dumps({"command": f"touch {marker}", "working_directory": str(tmp_path)})
+            response = client.post("/api/execute", content=body.encode(), headers={"Origin": "https://evil.example"})
+            assert response.status_code == 403
+            # browsers do not apply CORS to WebSockets at all
+            with pytest.raises(StarletteDisconnect):
+                with client.websocket_connect("/ws", headers={"Origin": "https://evil.example"}) as ws:
+                    ws.send_text(json.dumps({"action": "execute_command", "data": json.loads(body)}))
+                    ws.receive_text()
+            assert not marker.exists()
+            # a page served from localhost may still use the API
+            local = client.post("/api/list-directory", params={"directory": str(tmp_path)},
+                                headers={"Origin": "http://localhost:3000"})
+            assert local.status_code == 200
+
+    def test_allowed_origins_can_be_configured(self):
+        import main
+        with patch.object(main, "ALLOWED_ORIGINS", {"https://app.example.com"}):
+            assert main._origin_ok("https://app.example.com/")
+            assert main._origin_ok(None)
+            assert main._origin_ok("http://127.0.0.1:5173")
+            assert main._origin_ok("http://[::1]:5173")
+            assert not main._origin_ok("https://evil.example")
+            assert not main._origin_ok("null")
+            assert not main._origin_ok("https://localhost.evil.example")
+
+    def test_websocket_binary_frame_closes_connection_and_unregisters_it(self):
+        from fastapi.testclient import TestClient
+        from starlette.websockets import WebSocketDisconnect as StarletteDisconnect
+        import main
+        with patch.object(main, "API_TOKEN", "s3cret"):
+            client = TestClient(main.app)
+            before = len(main.manager.active_connections)
+            with pytest.raises(StarletteDisconnect):
+                with client.websocket_connect("/ws?token=s3cret") as ws:
+                    ws.send_bytes(b"\x00\x01")
+                    ws.receive_text()
+            assert len(main.manager.active_connections) == before
+
+    def test_token_is_redacted_from_server_logs(self):
+        import logging
+        import main
+        record = logging.LogRecord("uvicorn.error", logging.INFO, __file__, 1,
+                                   '%s - "WebSocket %s" [accepted]', ("127.0.0.1:1", "/ws?token=s3cret&x=1"), None)
+        main._RedactTokenFilter().filter(record)
+        assert "s3cret" not in record.getMessage()
+        assert "token=***" in record.getMessage()
 
     def test_with_token_configured_requests_need_it(self):
         from fastapi.testclient import TestClient
