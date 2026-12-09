@@ -6,6 +6,7 @@ import subprocess
 import re
 import ast
 import shutil
+import signal
 from typing import Dict, Any, Optional, List, Tuple
 from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request, status
@@ -132,6 +133,29 @@ class AgentResponse(BaseModel):
     message: str
     data: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
+
+DEFAULT_COMMAND_TIMEOUT = 30
+MAX_COMMAND_TIMEOUT = int(os.getenv("DEEP_AGENT_MAX_COMMAND_TIMEOUT", "600"))
+MAX_COMMAND_OUTPUT_CHARS = 200_000
+
+
+def _decode_output(raw: bytes) -> str:
+    """Decode command output without failing on non-UTF-8 bytes; cap the size returned to the client."""
+    text = raw.decode("utf-8", errors="replace")
+    if len(text) > MAX_COMMAND_OUTPUT_CHARS:
+        return text[:MAX_COMMAND_OUTPUT_CHARS] + "\n[output truncated]"
+    return text
+
+
+def _kill_process_tree(process) -> None:
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    except ProcessLookupError:
+        pass
+
 
 class DeepAgent:
     def __init__(self):
@@ -335,23 +359,30 @@ class DeepAgent:
                     error=f"File {file_path} does not exist"
                 )
             
-            # Create backup if requested
-            if request.backup:
-                backup_path = file_path.with_suffix(file_path.suffix + '.backup')
-                shutil.copy2(file_path, backup_path)
-            
+            if not request.old_text:
+                # str.replace("", x) inserts x between every character of the file
+                return AgentResponse(
+                    success=False,
+                    message="Invalid replace request",
+                    error="old_text must not be empty"
+                )
+
             with open(file_path, 'r', encoding='utf-8') as f:
                 content = f.read()
-            
-            if request.count == -1:
-                new_content = content.replace(request.old_text, request.new_text)
-            else:
-                new_content = content.replace(request.old_text, request.new_text, request.count)
-            
-            replacements_made = content.count(request.old_text) - new_content.count(request.old_text)
-            
-            with open(file_path, 'w', encoding='utf-8') as f:
-                f.write(new_content)
+
+            occurrences = content.count(request.old_text)
+            limit = request.count if request.count is not None and request.count >= 0 else -1
+            replacements_made = occurrences if limit < 0 else min(limit, occurrences)
+
+            if replacements_made > 0:
+                # Create backup if requested (only when the file actually changes)
+                if request.backup:
+                    backup_path = file_path.with_suffix(file_path.suffix + '.backup')
+                    shutil.copy2(file_path, backup_path)
+
+                new_content = content.replace(request.old_text, request.new_text, limit)
+                with open(file_path, 'w', encoding='utf-8') as f:
+                    f.write(new_content)
             
             return AgentResponse(
                 success=True,
@@ -384,37 +415,48 @@ class DeepAgent:
                     error=f"Directory {working_dir} does not exist"
                 )
             
+            timeout = request.timeout if request.timeout is not None else DEFAULT_COMMAND_TIMEOUT
+            if timeout <= 0 or timeout > MAX_COMMAND_TIMEOUT:
+                return AgentResponse(
+                    success=False,
+                    message="Invalid timeout",
+                    error=f"timeout must be between 1 and {MAX_COMMAND_TIMEOUT} seconds"
+                )
+
+            # Own process group (POSIX) so a timeout kills the whole tree, not only the shell
             process = await asyncio.create_subprocess_shell(
                 request.command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=working_dir
+                cwd=working_dir,
+                start_new_session=(os.name == "posix"),
             )
-            
+
             try:
                 stdout, stderr = await asyncio.wait_for(
                     process.communicate(),
-                    timeout=request.timeout
-                )
-                
-                return AgentResponse(
-                    success=process.returncode == 0,
-                    message="Command executed",
-                    data={
-                        "command": request.command,
-                        "return_code": process.returncode,
-                        "stdout": stdout.decode('utf-8'),
-                        "stderr": stderr.decode('utf-8'),
-                        "working_directory": str(working_dir)
-                    }
+                    timeout=timeout
                 )
             except asyncio.TimeoutError:
-                process.kill()
+                _kill_process_tree(process)
+                await process.wait()
                 return AgentResponse(
                     success=False,
                     message="Command timed out",
-                    error=f"Command exceeded timeout of {request.timeout} seconds"
+                    error=f"Command exceeded timeout of {timeout} seconds"
                 )
+
+            return AgentResponse(
+                success=process.returncode == 0,
+                message="Command executed",
+                data={
+                    "command": request.command,
+                    "return_code": process.returncode,
+                    "stdout": _decode_output(stdout),
+                    "stderr": _decode_output(stderr),
+                    "working_directory": str(working_dir)
+                }
+            )
         except Exception as e:
             logger.error(f"Error executing command: {str(e)}")
             return AgentResponse(
@@ -573,6 +615,11 @@ Provide a detailed analysis in JSON format with sections for quality, bugs, perf
         """Generate code based on description"""
         try:
             self._check_client()
+            # built outside the f-string: a backslash inside an f-string expression is a SyntaxError before Python 3.12
+            existing_code_section = (
+                f"Existing code to extend/modify:\n```{request.language}\n{request.existing_code}\n```"
+                if request.existing_code else ""
+            )
             system_prompt = f"""You are an expert {request.language} developer. Generate clean, efficient, and well-documented code based on the description.
 
 Requirements:
@@ -580,7 +627,7 @@ Requirements:
 - Description: {request.description}
 - Context: {request.context or "No additional context"}
 
-{("Existing code to extend/modify:\n```" + request.language + "\n" + request.existing_code + "\n```") if request.existing_code else ""}
+{existing_code_section}
 
 Provide only the code without explanations, wrapped in code blocks. Include proper error handling, documentation, and follow best practices."""
             

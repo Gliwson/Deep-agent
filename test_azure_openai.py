@@ -6,23 +6,33 @@ Test script for Azure OpenAI integration
 import asyncio
 import os
 import sys
+
+import pytest
 from dotenv import load_dotenv
 from openai import AsyncAzureOpenAI
 
 # Load environment variables
 load_dotenv()
 
-async def test_azure_openai():
+REQUIRED_VARS = [
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_ENDPOINT",
+    "AZURE_OPENAI_DEPLOYMENT_NAME"
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(any(not os.getenv(var) for var in REQUIRED_VARS),
+                    reason="live Azure OpenAI test: set " + ", ".join(REQUIRED_VARS))
+async def test_azure_openai_live():
+    """pytest entry point: one real (paid) chat completion, only when credentials are configured."""
+    assert await check_azure_openai()
+
+
+async def check_azure_openai():
     """Test Azure OpenAI connection and basic functionality"""
-    
-    # Check if required environment variables are set
-    required_vars = [
-        "AZURE_OPENAI_API_KEY",
-        "AZURE_OPENAI_ENDPOINT", 
-        "AZURE_OPENAI_DEPLOYMENT_NAME"
-    ]
-    
-    missing_vars = [var for var in required_vars if not os.getenv(var)]
+
+    missing_vars = [var for var in REQUIRED_VARS if not os.getenv(var)]
     if missing_vars:
         print(f"❌ Missing required environment variables: {', '.join(missing_vars)}")
         print("Please check your .env file and ensure all Azure OpenAI variables are set.")
@@ -73,7 +83,7 @@ async def main():
     print("🚀 Testing Azure OpenAI Integration")
     print("=" * 40)
     
-    success = await test_azure_openai()
+    success = await check_azure_openai()
     
     if success:
         print("\n✅ All tests passed! Your Azure OpenAI integration is working correctly.")

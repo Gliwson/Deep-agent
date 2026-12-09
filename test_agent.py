@@ -2,8 +2,11 @@ import pytest
 import asyncio
 import json
 from unittest.mock import Mock, patch, AsyncMock, mock_open
+import sys
+import time
 from main import (
-    DeepAgent, CodeAnalysisRequest, CodeGenerationRequest, TestGenerationRequest, 
+    DeepAgent, CodeAnalysisRequest, CodeGenerationRequest,
+    TestGenerationRequest as GenerateTestsRequest,  # alias: pytest would try to collect a "Test*" class
     RefactoringRequest, FileReadRequest, FileWriteRequest, SearchRequest, 
     ReplaceRequest, TerminalRequest, PlanningRequest
 )
@@ -77,7 +80,7 @@ class TestDeepAgent:
         """Test successful test generation"""
         self.mock_choice.message.content = "def test_calculate_sum():\n    assert calculate_sum(2, 3) == 5"
         
-        request = TestGenerationRequest(
+        request = GenerateTestsRequest(
             code="def calculate_sum(a, b):\n    return a + b",
             language="python",
             test_framework="pytest"
@@ -222,6 +225,110 @@ class TestDeepAgent:
                     
                     assert result.success is True
                     assert "created successfully" in result.message
+
+class TestCorrectnessFixes:
+    """Regression tests for replace_text / execute_command / prompt building."""
+
+    def setup_method(self):
+        self.agent = DeepAgent()
+
+    @pytest.mark.asyncio
+    async def test_replace_rejects_empty_old_text(self, tmp_path):
+        target = tmp_path / "f.txt"
+        target.write_text("abc", encoding="utf-8")
+
+        result = await self.agent.replace_text(ReplaceRequest(file_path=str(target), old_text="", new_text="X"))
+
+        assert result.success is False
+        assert target.read_text(encoding="utf-8") == "abc"  # str.replace("", "X") would give "XaXbXcX"
+
+    @pytest.mark.asyncio
+    async def test_replace_counts_replacements_when_new_text_contains_old_text(self, tmp_path):
+        target = tmp_path / "f.txt"
+        target.write_text("a b a", encoding="utf-8")
+
+        result = await self.agent.replace_text(
+            ReplaceRequest(file_path=str(target), old_text="a", new_text="aa", backup=False))
+
+        assert result.success is True
+        assert target.read_text(encoding="utf-8") == "aa b aa"
+        assert result.data["replacements_made"] == 2
+
+    @pytest.mark.asyncio
+    async def test_replace_respects_count(self, tmp_path):
+        target = tmp_path / "f.txt"
+        target.write_text("x x x", encoding="utf-8")
+
+        result = await self.agent.replace_text(
+            ReplaceRequest(file_path=str(target), old_text="x", new_text="y", count=1, backup=False))
+
+        assert target.read_text(encoding="utf-8") == "y x x"
+        assert result.data["replacements_made"] == 1
+
+    @pytest.mark.asyncio
+    async def test_replace_without_match_leaves_file_and_creates_no_backup(self, tmp_path):
+        target = tmp_path / "f.txt"
+        target.write_text("abc", encoding="utf-8")
+
+        result = await self.agent.replace_text(ReplaceRequest(file_path=str(target), old_text="zzz", new_text="y"))
+
+        assert result.success is True
+        assert result.data["replacements_made"] == 0
+        assert not (tmp_path / "f.txt.backup").exists()
+
+    @pytest.mark.asyncio
+    async def test_execute_command_handles_non_utf8_output(self, tmp_path):
+        result = await self.agent.execute_command(
+            TerminalRequest(command="printf 'ok\\377'", working_directory=str(tmp_path)))
+
+        assert result.success is True
+        assert result.data["stdout"].startswith("ok")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("timeout", [0, -5, 10 ** 6])
+    async def test_execute_command_rejects_out_of_range_timeout(self, tmp_path, timeout):
+        result = await self.agent.execute_command(
+            TerminalRequest(command="echo hi", working_directory=str(tmp_path), timeout=timeout))
+
+        assert result.success is False
+        assert "timeout" in result.error
+
+    @pytest.mark.asyncio
+    async def test_execute_command_null_timeout_uses_default(self, tmp_path):
+        result = await self.agent.execute_command(
+            TerminalRequest(command="echo hi", working_directory=str(tmp_path), timeout=None))
+
+        assert result.success is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+    async def test_execute_command_timeout_kills_child_processes(self, tmp_path):
+        marker = tmp_path / "marker"
+        start = time.monotonic()
+
+        result = await self.agent.execute_command(TerminalRequest(
+            command=f"(sleep 2 && touch {marker}) & sleep 10",
+            working_directory=str(tmp_path), timeout=1))
+
+        assert result.success is False
+        assert "timed out" in result.message
+        assert time.monotonic() - start < 5
+        await asyncio.sleep(2.5)
+        assert not marker.exists(), "background child survived the timeout"
+
+    @pytest.mark.asyncio
+    async def test_generate_code_includes_existing_code_in_prompt(self):
+        self.agent.client = Mock()
+        choice = Mock()
+        choice.message.content = "code"
+        self.agent.client.chat.completions.create = AsyncMock(return_value=Mock(choices=[choice]))
+
+        await self.agent.generate_code(CodeGenerationRequest(
+            description="extend", language="python", existing_code="def old():\n    pass"))
+
+        prompt = self.agent.client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+        assert "Existing code to extend/modify:\n```python\ndef old():\n    pass\n```" in prompt
+
 
 class TestWebSocketIntegration:
     """Integration tests for WebSocket functionality"""
