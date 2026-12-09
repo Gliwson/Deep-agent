@@ -220,6 +220,15 @@ AZURE_OPENAI_DEPLOYMENT_NAME=your-deployment-name
 - **Workspace**: `DEEP_AGENT_WORKSPACE`, domyślnie `/workspace`
 - **Token API**: `DEEP_AGENT_API_TOKEN` — gdy ustawiony, REST wymaga `Authorization: Bearer <token>`,
   a WebSocket `ws://host:8000/ws?token=<token>` (albo tego samego nagłówka). `/` i `/health` są publiczne.
+  Token z query stringu jest maskowany (`token=***`) w logach uvicorna.
+- **Bez tokenu** serwer obsługuje tylko klientów z loopbacku, którzy adresują go nazwą loopback
+  (`localhost`, `127.0.0.1`, `[::1]`). Żądania z sieci, z opublikowanego portu Dockera albo z obcą nazwą hosta
+  (DNS rebinding) dostają `403`. W Dockerze token jest więc w praktyce obowiązkowy.
+- **Origin**: żądania z nagłówkiem `Origin` (przeglądarka) są przyjmowane tylko z originów loopback
+  oraz z listy `DEEP_AGENT_ALLOWED_ORIGINS` (rozdzielanej przecinkami, np. `https://app.example.com`).
+  Chroni to przed stronami WWW, które próbowałyby sterować lokalnym agentem: przeglądarki nie stosują CORS
+  do WebSocketów, a część żądań POST wysyłają bez preflightu. Klienci spoza przeglądarki (curl, `websockets`)
+  nie wysyłają `Origin`, więc ich to nie dotyczy.
 
 ## 📊 Przykłady Użycia
 
@@ -300,8 +309,9 @@ python -m pytest test_agent.py::TestPerformance -v
 ## 🔒 Bezpieczeństwo
 
 > **Uwaga:** API czyta i zapisuje dowolne pliki dostępne dla procesu oraz wykonuje polecenia powłoki.
-> Nie wystawiaj go poza localhost bez `DEEP_AGENT_API_TOKEN`, TLS (reverse proxy) i izolacji (kontener
-> bez roota, zamontowany tylko katalog roboczy). Ścieżki nie są ograniczane do workspace.
+> Bez `DEEP_AGENT_API_TOKEN` serwer odmawia klientom spoza loopbacku. Poza localhostem używaj tokenu, TLS
+> (reverse proxy) i izolacji (kontener bez roota, zamontowany tylko katalog roboczy). Ścieżki nie są
+> ograniczane do workspace, a `execute_command` uruchamia dowolne polecenie powłoki.
 
 - **Walidacja wejścia** - wszystkie dane są walidowane
 - **Timeout komend** - ochrona przed zawieszeniem
