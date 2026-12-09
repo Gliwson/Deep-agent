@@ -89,9 +89,10 @@ docker run --rm -p 127.0.0.1:8000:8000 --env-file .env \
 Obraz działa jako użytkownik bez roota i ma `HEALTHCHECK` na `/health`.
 
 ### Testy
+Wymagany Python 3.11+ (CI: 3.11, 3.12, 3.13).
 ```bash
-# Wszystkie testy
-python -m pytest test_agent.py -v
+# Testy jednostkowe (bez sieci) + test na żywo Azure OpenAI, pomijany bez kluczy
+python -m pytest -v
 
 # Konkretne testy
 python -m pytest test_agent.py::TestDeepAgent::test_analyze_code_success -v
@@ -218,6 +219,8 @@ AZURE_OPENAI_DEPLOYMENT_NAME=your-deployment-name
 - **Port**: `PORT`, domyślnie 8000
 - **Host**: `HOST`, domyślnie `127.0.0.1` (w obrazie Docker `0.0.0.0`)
 - **Workspace**: `DEEP_AGENT_WORKSPACE`, domyślnie `/workspace`
+- **Limit czasu komend**: `timeout` w `execute_command` (domyślnie 30 s) musi mieścić się w 1…`DEEP_AGENT_MAX_COMMAND_TIMEOUT`
+  (domyślnie 600 s); po przekroczeniu zabijana jest cała grupa procesów, nie tylko powłoka
 - **Token API**: `DEEP_AGENT_API_TOKEN` — gdy ustawiony, REST wymaga `Authorization: Bearer <token>`,
   a WebSocket `ws://host:8000/ws?token=<token>` (albo tego samego nagłówka). `/` i `/health` są publiczne.
 
@@ -268,6 +271,10 @@ print(response.json())
 ```bash
 python -m pytest test_agent.py -v
 ```
+
+`test_azure_openai.py` wykonuje jedno prawdziwe (płatne) wywołanie modelu i uruchamia się tylko, gdy ustawione są
+`AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT` i `AZURE_OPENAI_DEPLOYMENT_NAME` (także z lokalnego `.env`).
+W CI zawsze jest pomijany.
 
 ### Testy Integracyjne
 ```bash
